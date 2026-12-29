@@ -123,6 +123,27 @@ func (y *ShardYerlesim) gonder(ctx context.Context,dugumID uint32,id uint64,meti
 	return err
 }
 
+func (y *ShardYerlesim) oku(ctx context.Context, dugumID uint32,id uint64)(string,error){
+	c, err := y.kume.Istemci(dugumID) // Hattı al
+	if err != nil {
+		return "",err
+	}
+	ctx , iptal := context.WithTimeout(ctx,time.Second) // 1 sn bekle
+	defer iptal()
+	cevap, err := c.Getir(ctx, &kumepb.GetirIstek{Id:id})
+
+	if err != nil {
+		return "",err
+
+	}
+	if !cevap.Bulundu {
+		return "", ErrBulunamadi
+	}
+
+	return cevap.Metin, nil
+}
+
+
 
 func (y *ShardYerlesim) Ekle(ctx context.Context, id uint64, metin string, v []byte) error {
 
@@ -154,9 +175,25 @@ func (y *ShardYerlesim) Ekle(ctx context.Context, id uint64, metin string, v []b
 	return nil
 }
 
+
+
 func (y *ShardYerlesim) Getir(ctx context.Context, id uint64) (string, error) {
-	// TODO
-	return "", ErrYapilmadi
+	y.mu.Lock()
+	kopyalar , kayitli := y.katalog[id]
+	y.mu.Unlock()
+
+
+	if !kayitli {
+		return "", ErrBulunamadi
+	}
+
+	for _, dugumID := range kopyalar {
+		metin ,err:= y.oku(ctx,dugumID,id)
+		if err == nil {
+			return metin,nil
+		}
+	}
+	return "", ErrErisilemez
 }
 
 func (y *ShardYerlesim) Sor(ctx context.Context, v []byte, k int) ([]vektor.Sonuc, int, int, error) {
