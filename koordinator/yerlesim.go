@@ -73,23 +73,21 @@ type ShardYerlesim struct {
 	kume  *Kume
 	kopya int    // R
 	veri  string // katalog.log'un klasörü
-	// TODO: katalog, shard haritası, kilitler...
-
-	mu sync.Mutex //Koruma
-	katalog map[uint64][]uint32 // Kayıt id -> bulunduğu düğümler
-	eklenen map[uint64]bool // şu anda eklenmekte olan numaralar
+	katalog *Katalog // diskteki defter (katalog.go)
 }
 
 // YeniShardYerlesim, katalogu diskten yükleyip yerleşimi hazırlamaktadır.
 func YeniShardYerlesim(kume *Kume, kopya int, veri string) (*ShardYerlesim, error) {
-	// TODO
+	katalog, err := AcKatalog(veri)
+	if err != nil {
+		return nil, err
+	}
 	return &ShardYerlesim{
-		kume: kume,
-		kopya:kopya,
-		veri: veri,
-		katalog: map[uint64][]uint32{},
-		eklenen: map[uint64]bool{},
-	},nil
+		kume:    kume,
+		kopya:   kopya,
+		veri:    veri,
+		katalog: katalog,
+	}, nil
 }
 
 
@@ -98,12 +96,12 @@ func YeniShardYerlesim(kume *Kume, kopya int, veri string) (*ShardYerlesim, erro
 //4. düğüm ölüyse hangi ikisine yazılır?
 const shardSayisi = 100
 func (y *ShardYerlesim) adaylar(id uint64) []uint32{
-	uyeler := y.kume.Uyeler() //Bütün düğümlerin listesi
-	shard := int(id % shardSayisi) // Kaydın kutu numarası 
+	uyeler := y.kume.Uyeler() 
+	shard := int(id % shardSayisi) 
 
 	var sonuc []uint32
 	for i := range uyeler  {
-		u := uyeler [(shard+i)%len(uyeler)] // Bakılan düğüm
+		u := uyeler [(shard+i)%len(uyeler)] 
 		if u.Canli {
 			sonuc = append(sonuc, u.ID)
 		}
@@ -113,15 +111,15 @@ func (y *ShardYerlesim) adaylar(id uint64) []uint32{
 
 
 func (y *ShardYerlesim) gonder(ctx context.Context,dugumID uint32,id uint64,metin string, v[]byte) error {
-	c, err := y.kume.Istemci(dugumID) // Düğümün id'sini al
+	c, err := y.kume.Istemci(dugumID) 
 
-	if err != nil {//Alınmadıysa hatayı bildir çık.
+	if err != nil {
 		return err
 	}
-	ctx,iptal := context.WithTimeout(ctx,3*time.Second) // En fazla 3 sn bekle
-	defer iptal()//iş Bitince iptal et sayacı kapat
+	ctx,iptal := context.WithTimeout(ctx,3*time.Second)
+	defer iptal()
 
-	_, err = c.Kaydet(ctx,&kumepb.KaydetIstek{Id:id,Metin:metin,Vektor:v}) // kaydet ve cevabı bekle
+	_, err = c.Kaydet(ctx,&kumepb.KaydetIstek{Id:id,Metin:metin,Vektor:v}) 
 	return err
 }
 
@@ -146,11 +144,11 @@ func (y *ShardYerlesim) hepsineGonder(ctx context.Context, grup []uint32, id uin
 	return onaylayan
 }
 func (y *ShardYerlesim) oku(ctx context.Context, dugumID uint32,id uint64)(string,error){
-	c, err := y.kume.Istemci(dugumID) // Hattı al
+	c, err := y.kume.Istemci(dugumID)
 	if err != nil {
 		return "",err
 	}
-	ctx , iptal := context.WithTimeout(ctx,time.Second) // 1 sn bekle
+	ctx , iptal := context.WithTimeout(ctx,time.Second) 
 	defer iptal()
 	cevap, err := c.Getir(ctx, &kumepb.GetirIstek{Id:id})
 
@@ -168,21 +166,10 @@ func (y *ShardYerlesim) oku(ctx context.Context, dugumID uint32,id uint64)(strin
 
 
 func (y *ShardYerlesim) Ekle(ctx context.Context, id uint64, metin string, v []byte) error {
-	y.mu.Lock()
-	_, kayitli := y.katalog[id]
-	if kayitli || y.eklenen[id] {
-		y.mu.Unlock()
+	if !y.katalog.RezerveEt(id) {
 		return ErrVar
 	}
-	y.eklenen[id] = true 
-	y.mu.Unlock()
-
-	defer func() {
-		y.mu.Lock()
-		delete(y.eklenen, id)
-		y.mu.Unlock()
-	}()
-
+	defer y.katalog.RezerviBirak(id) 
 
 	var yazilan []uint32
 	sira := y.adaylar(id)
@@ -196,28 +183,22 @@ func (y *ShardYerlesim) Ekle(ctx context.Context, id uint64, metin string, v []b
 		return ErrYetersizKopya
 	}
 
-	y.mu.Lock()
-	y.katalog[id] = yazilan
-	y.mu.Unlock()
-	return nil
+	return y.katalog.Kaydet(id, yazilan) 
 }
 
 
 
 func (y *ShardYerlesim) Getir(ctx context.Context, id uint64) (string, error) {
-	y.mu.Lock()
-	kopyalar , kayitli := y.katalog[id]
-	y.mu.Unlock()
-
+	kopyalar, kayitli := y.katalog.Dugumler(id)
 
 	if !kayitli {
 		return "", ErrBulunamadi
 	}
 
 	for _, dugumID := range y.canlilarOnce(kopyalar) {
-		metin ,err:= y.oku(ctx,dugumID,id)
+		metin, err := y.oku(ctx, dugumID, id)
 		if err == nil {
-			return metin,nil
+			return metin, nil
 		}
 	}
 	return "", ErrErisilemez
@@ -267,29 +248,23 @@ func (y *ShardYerlesim) Sor(ctx context.Context, v []byte, k int) ([]vektor.Sonu
 	var hepsi []vektor.Sonuc
 	gorulen := map[uint64]bool{}
 	cevapVeren := 0
-	y.mu.Lock()
 	for i := range canlilar {
 		if hatalar[i] != nil {
 			continue
 		}
 		cevapVeren++
 		for _, s := range cevaplar[i] {
-			_, katalogda := y.katalog[s.Id]
-			if !katalogda || gorulen[s.Id] {
+			if !y.katalog.VarMi(s.Id) || gorulen[s.Id] {
 				continue
 			}
 			gorulen[s.Id] = true
 			hepsi = append(hepsi, vektor.Sonuc{ID: s.Id, Skor: s.Skor, Metin: s.Metin})
 		}
 	}
-	y.mu.Unlock()
 
 	return vektor.EnIyiK(hepsi, k), cevapVeren, len(canlilar), nil
 }
 
 func (y *ShardYerlesim) Toplam() int {
-	// TODO
-	y.mu.Lock()
-	defer y.mu.Unlock()
-	return len(y.katalog)
+	return y.katalog.Sayi()
 }
