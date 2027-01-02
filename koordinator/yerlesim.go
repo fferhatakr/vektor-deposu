@@ -77,6 +77,7 @@ type ShardYerlesim struct {
 
 	mu sync.Mutex //Koruma
 	katalog map[uint64][]uint32 // Kayıt id -> bulunduğu düğümler
+	eklenen map[uint64]bool // şu anda eklenmekte olan numaralar
 }
 
 // YeniShardYerlesim, katalogu diskten yükleyip yerleşimi hazırlamaktadır.
@@ -87,6 +88,7 @@ func YeniShardYerlesim(kume *Kume, kopya int, veri string) (*ShardYerlesim, erro
 		kopya:kopya,
 		veri: veri,
 		katalog: map[uint64][]uint32{},
+		eklenen: map[uint64]bool{},
 	},nil
 }
 
@@ -95,7 +97,7 @@ func YeniShardYerlesim(kume *Kume, kopya int, veri string) (*ShardYerlesim, erro
 //Hangi iki düğüme yazılır?
 //4. düğüm ölüyse hangi ikisine yazılır?
 const shardSayisi = 100
-func (y *ShardYerlesim) ekleAdaylari(id uint64) []uint32{
+func (y *ShardYerlesim) adaylar(id uint64) []uint32{
 	uyeler := y.kume.Uyeler() //Bütün düğümlerin listesi
 	shard := int(id % shardSayisi) // Kaydın kutu numarası 
 
@@ -123,6 +125,26 @@ func (y *ShardYerlesim) gonder(ctx context.Context,dugumID uint32,id uint64,meti
 	return err
 }
 
+func (y *ShardYerlesim) hepsineGonder(ctx context.Context, grup []uint32, id uint64, metin string, v []byte) []uint32 {
+	hatalar := make([]error, len(grup)) 
+	var wg sync.WaitGroup
+	for i, dugumID := range grup {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			hatalar[i] = y.gonder(ctx, dugumID, id, metin, v)
+		}()
+	}
+	wg.Wait()
+
+	var onaylayan []uint32
+	for i, dugumID := range grup {
+		if hatalar[i] == nil {
+			onaylayan = append(onaylayan, dugumID)
+		}
+	}
+	return onaylayan
+}
 func (y *ShardYerlesim) oku(ctx context.Context, dugumID uint32,id uint64)(string,error){
 	c, err := y.kume.Istemci(dugumID) // Hattı al
 	if err != nil {
@@ -146,25 +168,30 @@ func (y *ShardYerlesim) oku(ctx context.Context, dugumID uint32,id uint64)(strin
 
 
 func (y *ShardYerlesim) Ekle(ctx context.Context, id uint64, metin string, v []byte) error {
-
-	// NUmara daha önceden eklendi mi? Kontrol sağlar
 	y.mu.Lock()
 	_, kayitli := y.katalog[id]
-	y.mu.Unlock()
-	if kayitli {
+	if kayitli || y.eklenen[id] {
+		y.mu.Unlock()
 		return ErrVar
 	}
+	y.eklenen[id] = true 
+	y.mu.Unlock()
+
+	defer func() {
+		y.mu.Lock()
+		delete(y.eklenen, id)
+		y.mu.Unlock()
+	}()
 
 
 	var yazilan []uint32
-	for _ , dugumID := range y.ekleAdaylari(id){
-		if len(yazilan) == y.kopya{
-			break
-		}
-		if err := y.gonder(ctx, dugumID,id,metin,v); err == nil {
-			yazilan = append(yazilan,dugumID)
-		}
+	sira := y.adaylar(id)
+	for len(yazilan) < y.kopya && len(sira) > 0 {
+		n := min(y.kopya-len(yazilan), len(sira))
+		yazilan = append(yazilan, y.hepsineGonder(ctx, sira[:n], id, metin, v)...)
+		sira = sira[n:]
 	}
+
 	if len(yazilan) < y.kopya {
 		return ErrYetersizKopya
 	}
@@ -187,7 +214,7 @@ func (y *ShardYerlesim) Getir(ctx context.Context, id uint64) (string, error) {
 		return "", ErrBulunamadi
 	}
 
-	for _, dugumID := range kopyalar {
+	for _, dugumID := range y.canlilarOnce(kopyalar) {
 		metin ,err:= y.oku(ctx,dugumID,id)
 		if err == nil {
 			return metin,nil
@@ -196,9 +223,68 @@ func (y *ShardYerlesim) Getir(ctx context.Context, id uint64) (string, error) {
 	return "", ErrErisilemez
 }
 
+func (y *ShardYerlesim) canlilarOnce(kopyalar []uint32) []uint32 {
+	var canli , olu []uint32
+	for _ , dugumID := range kopyalar{
+		u, _ := y.kume.Uye(dugumID)
+		if u.Canli {
+			canli = append(canli,dugumID)
+		}else{
+			olu = append(olu,dugumID)
+		}
+	}
+	return append(canli,olu...)
+}
+
+func (y *ShardYerlesim) dugumeSor(ctx context.Context, dugumID uint32, v []byte, k int) ([]*kumepb.Sonuc, error) {
+	c, err := y.kume.Istemci(dugumID)
+	if err != nil {
+		return nil, err
+	}
+	ctx, iptal := context.WithTimeout(ctx, 2*time.Second)
+	defer iptal()
+	cevap, err := c.Ara(ctx, &kumepb.AraIstek{Vektor: v, K: uint32(k)})
+	if err != nil {
+		return nil, err
+	}
+	return cevap.Sonuclar, nil
+}
+
 func (y *ShardYerlesim) Sor(ctx context.Context, v []byte, k int) ([]vektor.Sonuc, int, int, error) {
-	// TODO
-	return nil, 0, 0, ErrYapilmadi
+	canlilar := y.kume.CanliUyeler()
+	cevaplar := make([][]*kumepb.Sonuc, len(canlilar))
+	hatalar := make([]error, len(canlilar))
+	var wg sync.WaitGroup
+	for i, u := range canlilar {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cevaplar[i], hatalar[i] = y.dugumeSor(ctx, u.ID, v, k)
+		}()
+	}
+	wg.Wait()
+
+	var hepsi []vektor.Sonuc
+	gorulen := map[uint64]bool{}
+	cevapVeren := 0
+	y.mu.Lock()
+	for i := range canlilar {
+		if hatalar[i] != nil {
+			continue
+		}
+		cevapVeren++
+		for _, s := range cevaplar[i] {
+			_, katalogda := y.katalog[s.Id]
+			if !katalogda || gorulen[s.Id] {
+				continue
+			}
+			gorulen[s.Id] = true
+			hepsi = append(hepsi, vektor.Sonuc{ID: s.Id, Skor: s.Skor, Metin: s.Metin})
+		}
+	}
+	y.mu.Unlock()
+
+	return vektor.EnIyiK(hepsi, k), cevapVeren, len(canlilar), nil
 }
 
 func (y *ShardYerlesim) Toplam() int {
