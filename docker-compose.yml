@@ -30,6 +30,8 @@ services:
 
   # Depolama düğümleri. Kaç tane başlatılırsa o kadarı kümeye katılmaktadır.
   dugum:
+    depends_on:
+      - koordinator
     build:
       context: .
       target: dugum
