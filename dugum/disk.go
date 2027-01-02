@@ -60,7 +60,7 @@ type DiskDepo struct {
 	vektorF *os.File // açık vektör.dat
 	ofset map[uint64]int64 // id-> metin.dattaki yeri
 	metinSonu int64 // metin.datın boyu(bayt)
-	// TODO: açık dosyalar, id → ofset haritası, mmap edilmiş bölge, kilitler...
+	indeks *aramaIndeksi // mmap ile arama (ara.go)
 }
 
 const baslikBoyu = 16 
@@ -99,6 +99,11 @@ func AcDiskDepo(klasor string) (*DiskDepo, error) {
 	}
 
 	if err := d.kurtar(); err != nil {
+		d.Kapat()
+		return nil, err
+	}
+	d.indeks = &aramaIndeksi{dosya: d.vektorF}
+	if err := d.indeks.Guncelle(len(d.ofset)); err != nil {
 		d.Kapat()
 		return nil, err
 	}
@@ -228,6 +233,9 @@ func (d *DiskDepo) Kaydet(id uint64, metin string, v []byte) error {
 
 	d.ofset[id] = d.metinSonu //ikisi de diskte; listeye ekle, tamam de
 	d.metinSonu += int64(len(kayit))
+	if err := d.indeks.Guncelle(len(d.ofset)); err != nil { // yeni kayıt aranabilir olsun
+		log.Fatalf("vektor.dat eşlenemedi, düğüm duruyor: %v", err)
+	}
 	return nil
 }
 
@@ -254,8 +262,15 @@ func (d *DiskDepo) Getir(id uint64) (string, bool, error) {
 }
 
 func (d *DiskDepo) Ara(sorgu []float32, k int) ([]vektor.Sonuc, error) {
-	// TODO
-	return nil, ErrYapilmadi
+	sonuclar := d.indeks.enYakinlar(sorgu, k)
+	for i := range sonuclar { // her sonucun cümlesini diskten oku
+		metin, _, err := d.Getir(sonuclar[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		sonuclar[i].Metin = metin
+	}
+	return sonuclar, nil
 }
 
 func (d *DiskDepo) Sayi() int {
@@ -267,5 +282,9 @@ func (d *DiskDepo) Sayi() int {
 func (d *DiskDepo) Kapat() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return errors.Join(d.metinF.Close(), d.vektorF.Close())
+	var indeksHatasi error
+	if d.indeks != nil {
+		indeksHatasi = d.indeks.Kapat()
+	}
+	return errors.Join(indeksHatasi, d.metinF.Close(), d.vektorF.Close())
 }
